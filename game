@@ -8,7 +8,9 @@ Controls:
     SPACE      Add a ball (hold to add gradually)
     A          Toggle auto-spawn (slow drip)
     P          Pause/unpause container rotation
-    LEFT/RIGHT Decrease/Increase rotation speed
+    LEFT/RIGHT Decrease/Increase rotation speed (hold for gradual)
+    Z / X      Spin balls CCW / CW
+    F          Toggle container shake
     UP/DOWN    Increase/Decrease gravity
     [ / ]      Decrease/Increase polygon sides (3..48)
     S          Toggle slow motion (0.5x)
@@ -46,6 +48,11 @@ INIT_GRAVITY       = 900.0              # px/s^2 (downward)
 CONTAINER_MARGIN   = 90                 # margin from screen edges
 AUTO_SPAWN_RATE    = 0.5                # balls per second when auto-spawn enabled
 SLOWMO_FACTOR      = 0.5                # 50% speed when slowmo
+# Additional dynamics
+ROT_ACCEL          = math.radians(90)   # rad/s^2 when holding LEFT/RIGHT
+MAX_ROT_SPEED      = math.radians(720)  # cap container spin
+BALL_SPIN_IMPULSE  = 170.0              # impulse magnitude for spinning balls
+SHAKE_OFFSET       = 18.0               # container shake range in pixels
 # ----------------------------------------------------------------
 
 
@@ -128,10 +135,11 @@ class Aikazigon:
         pts = []
         angle = self.body.angle
         step = 2 * math.pi / self.sides
+        cx, cy = self.body.position
         for k in range(self.sides):
             a = angle + k * step
-            x = self.center.x + self.radius * math.cos(a)
-            y = self.center.y + self.radius * math.sin(a)
+            x = cx + self.radius * math.cos(a)
+            y = cy + self.radius * math.sin(a)
             pts.append((int(x), int(y)))
 
         if len(pts) >= 3:
@@ -238,6 +246,7 @@ def main():
     slowmo = False
     help_on = True
     gravity_sign = 1.0
+    container_shake = False
 
     # Subtle rumble based on collision impulse
     shake = 0.0
@@ -318,6 +327,8 @@ def main():
                     aikazigon.set_angle(0.0)
                     rotation_speed = INIT_ROT_SPEED * (1 if gravity_sign > 0 else -1)
                     space.gravity = (0.0, INIT_GRAVITY * gravity_sign)
+                    container_shake = False
+                    aikazigon.body.position = Vec2d(aikazigon.center)
 
                 elif event.key == pygame.K_c:
                     # Clear balls only
@@ -327,6 +338,21 @@ def main():
 
                 elif event.key == pygame.K_h:
                     help_on = not help_on
+
+                elif event.key == pygame.K_z:
+                    for b in balls:
+                        rel = b.body.position - aikazigon.body.position
+                        tangent = rel.perpendicular().normalized()
+                        b.body.apply_impulse_at_world_point(tangent * BALL_SPIN_IMPULSE * b.body.mass, b.body.position)
+
+                elif event.key == pygame.K_x:
+                    for b in balls:
+                        rel = b.body.position - aikazigon.body.position
+                        tangent = -rel.perpendicular().normalized()
+                        b.body.apply_impulse_at_world_point(tangent * BALL_SPIN_IMPULSE * b.body.mass, b.body.position)
+
+                elif event.key == pygame.K_f:
+                    container_shake = not container_shake
 
         # Hold SPACE to add balls gradually
         keys = pygame.key.get_pressed()
@@ -346,6 +372,20 @@ def main():
                 pos = center + Vec2d(rng.uniform(-radius * 0.3, radius * 0.3),
                                      rng.uniform(-radius * 0.3, radius * 0.3))
                 balls.append(Ball(space, pos))
+
+        # Continuous rotation control and optional container shake
+        if keys[pygame.K_LEFT]:
+            rotation_speed -= ROT_ACCEL * dt
+        if keys[pygame.K_RIGHT]:
+            rotation_speed += ROT_ACCEL * dt
+        rotation_speed = max(-MAX_ROT_SPEED, min(MAX_ROT_SPEED, rotation_speed))
+
+        if container_shake:
+            offset = Vec2d(rng.uniform(-SHAKE_OFFSET, SHAKE_OFFSET),
+                           rng.uniform(-SHAKE_OFFSET, SHAKE_OFFSET))
+            aikazigon.body.position = aikazigon.center + offset
+        else:
+            aikazigon.body.position = Vec2d(aikazigon.center)
 
         # --------------- Physics step (fixed) ---------------
         # Update container rotation (kinematic body) velocity
@@ -404,7 +444,8 @@ def main():
         if help_on:
             help_lines = [
                 "SPACE add balls (hold)   A auto-spawn",
-                "[ / ] sides              LEFT/RIGHT rotation speed",
+                "[ / ] sides              LEFT/RIGHT rot speed",
+                "Z/X swirl balls          F container shake",
                 "UP/DOWN gravity          G flip gravity",
                 "S slow-mo                P pause rotation",
                 "C clear balls            R reset",
@@ -412,7 +453,7 @@ def main():
             ]
             font2 = pygame.font.SysFont("consolas,menlo,monospace", 16)
             pad = 8
-            block_w = 520
+            block_w = 560
             block_h = pad * 2 + len(help_lines) * 20
             help_bg = pygame.Surface((block_w, block_h), pygame.SRCALPHA)
             pygame.draw.rect(help_bg, (10, 14, 28, 190), help_bg.get_rect(), border_radius=6)

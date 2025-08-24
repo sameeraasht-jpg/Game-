@@ -1,0 +1,434 @@
+"""
+Rotating Aikazigon — an immersive physics toy
+
+Requirements:
+    pip install pygame==2.5.2 pymunk==6.6.0
+
+Controls:
+    SPACE      Add a ball (hold to add gradually)
+    A          Toggle auto-spawn (slow drip)
+    P          Pause/unpause container rotation
+    LEFT/RIGHT Decrease/Increase rotation speed
+    UP/DOWN    Increase/Decrease gravity
+    [ / ]      Decrease/Increase polygon sides (3..48)
+    S          Toggle slow motion (0.5x)
+    G          Flip gravity direction
+    R          Reset (remove balls, re-center)
+    C          Clear balls only
+    H          Toggle help overlay
+"""
+
+import math
+import random
+from collections import deque
+
+import pygame
+import pymunk
+from pymunk.vec2d import Vec2d
+import pymunk.pygame_util
+
+# --------------------------- Tunables ---------------------------
+SCREEN_W, SCREEN_H = 1280, 800
+FPS                = 120
+BG_COLOR           = (7, 10, 20)       # deep blue-black
+VIGNETTE_ALPHA     = 95
+TRAIL_FADE_ALPHA   = 30                # higher = shorter trails
+TRAIL_LEN          = 18
+BALL_MIN_R, BALL_MAX_R = 10, 22
+BALL_ELASTICITY    = 0.9
+BALL_FRICTION      = 0.4
+WALL_THICKNESS     = 7.0               # visual + collision radius for wall segments
+WALL_ELASTICITY    = 0.95
+WALL_FRICTION      = 0.8
+INIT_SIDES         = 13                 # "Aikazigon" default
+INIT_ROT_SPEED     = math.radians(25)   # rad/s (positive = CCW visually)
+INIT_GRAVITY       = 900.0              # px/s^2 (downward)
+CONTAINER_MARGIN   = 90                 # margin from screen edges
+AUTO_SPAWN_RATE    = 0.5                # balls per second when auto-spawn enabled
+SLOWMO_FACTOR      = 0.5                # 50% speed when slowmo
+# ----------------------------------------------------------------
+
+
+def nice_color():
+    """Return a vibrant RGB color."""
+    # HSV -> RGB (quick approximate)
+    h = random.random()
+    s = 0.75 + 0.25 * random.random()
+    v = 0.85 + 0.15 * random.random()
+    i = int(h * 6)
+    f = h * 6 - i
+    p = v * (1 - s)
+    q = v * (1 - f * s)
+    t = v * (1 - (1 - f) * s)
+    i = i % 6
+    if i == 0: r, g, b = v, t, p
+    elif i == 1: r, g, b = q, v, p
+    elif i == 2: r, g, b = p, v, t
+    elif i == 3: r, g, b = p, q, v
+    elif i == 4: r, g, b = t, p, v
+    else: r, g, b = v, p, q
+    return (int(r * 255), int(g * 255), int(b * 255))
+
+
+def regular_polygon_points(n, radius):
+    """Return local-space points of a regular n-gon centered at (0,0)."""
+    pts = []
+    for k in range(n):
+        a = 2.0 * math.pi * (k / n)
+        pts.append((radius * math.cos(a), radius * math.sin(a)))
+    return pts
+
+
+class Aikazigon:
+    """Rotating polygon container built from kinematic wall segments."""
+    def __init__(self, space, center, radius, sides, thickness):
+        self.space = space
+        self.center = Vec2d(center)
+        self.radius = radius
+        self.sides = int(max(3, sides))
+        self.thickness = thickness
+
+        self.body = pymunk.Body(body_type=pymunk.Body.KINEMATIC)
+        self.body.position = self.center
+        self.shapes = []
+        self.build_walls()
+
+    def build_walls(self):
+        # Remove old shapes if rebuilding
+        if self.shapes:
+            self.space.remove(*self.shapes)
+            self.shapes.clear()
+
+        # Create edges using local-space coords on the kinematic body
+        pts = regular_polygon_points(self.sides, self.radius)
+        for i in range(self.sides):
+            a = Vec2d(*pts[i])
+            b = Vec2d(*pts[(i + 1) % self.sides])
+            seg = pymunk.Segment(self.body, a, b, self.thickness)
+            seg.elasticity = WALL_ELASTICITY
+            seg.friction = WALL_FRICTION
+            seg.filter = pymunk.ShapeFilter(categories=0x1, mask=pymunk.ShapeFilter.ALL_MASKS())
+            self.space.add(seg)
+            self.shapes.append(seg)
+
+    def set_sides(self, sides):
+        sides = int(max(3, min(48, sides)))
+        if sides != self.sides:
+            self.sides = sides
+            self.build_walls()
+
+    def set_angular_velocity(self, omega):
+        self.body.angular_velocity = omega
+
+    def set_angle(self, angle):
+        self.body.angle = angle
+
+    def draw(self, surf):
+        # Draw polygon outline (rotated)
+        pts = []
+        angle = self.body.angle
+        step = 2 * math.pi / self.sides
+        for k in range(self.sides):
+            a = angle + k * step
+            x = self.center.x + self.radius * math.cos(a)
+            y = self.center.y + self.radius * math.sin(a)
+            pts.append((int(x), int(y)))
+
+        if len(pts) >= 3:
+            pygame.draw.polygon(surf, (160, 190, 220), pts, width=2)
+            # subtle corner dots
+            for p in pts:
+                pygame.draw.circle(surf, (90, 120, 180), p, 2)
+
+
+class Ball:
+    """Convenience wrapper around a dynamic circle body+shape with a trail."""
+    def __init__(self, space, pos, radius=None, color=None):
+        self.space = space
+        self.radius = radius if radius is not None else random.randint(BALL_MIN_R, BALL_MAX_R)
+        self.color = color if color is not None else nice_color()
+        mass = max(0.8, (self.radius ** 2) * 0.0018)  # scale mass with area
+
+        moment = pymunk.moment_for_circle(mass, 0, self.radius)
+        self.body = pymunk.Body(mass, moment)
+        self.body.position = pos + (random.uniform(-8, 8), random.uniform(-8, 8))
+        self.shape = pymunk.Circle(self.body, self.radius)
+        self.shape.elasticity = BALL_ELASTICITY
+        self.shape.friction = BALL_FRICTION
+        self.shape.color = self.color
+        self.space.add(self.body, self.shape)
+
+        # For drawing a glow + trail
+        self.trail = deque(maxlen=TRAIL_LEN)
+
+    def draw(self, surf):
+        x, y = int(self.body.position.x), int(self.body.position.y)
+
+        # Update trail
+        self.trail.appendleft((x, y))
+
+        # Glow
+        glow = pygame.Surface((self.radius * 8, self.radius * 8), pygame.SRCALPHA)
+        gx, gy = glow.get_width() // 2, glow.get_height() // 2
+        base = self.color
+        for r, alpha in ((self.radius*3, 18), (self.radius*2, 35), (self.radius*1.4, 55)):
+            pygame.draw.circle(glow, (*base, alpha), (gx, gy), int(r))
+        surf.blit(glow, (x - gx, y - gy), special_flags=pygame.BLEND_ADD)
+
+        # Core
+        pygame.draw.circle(surf, self.color, (x, y), self.radius)
+
+        # Trail lines (fade)
+        if len(self.trail) > 1:
+            for i in range(len(self.trail) - 1):
+                p1 = self.trail[i]
+                p2 = self.trail[i + 1]
+                alpha = max(18, 120 - i * 6)
+                c = (*self.color, alpha)
+                trail_layer = pygame.Surface(surf.get_size(), pygame.SRCALPHA)
+                pygame.draw.line(trail_layer, c, p1, p2, width=max(1, self.radius // 5))
+                surf.blit(trail_layer, (0, 0))
+
+    def remove(self):
+        if self.shape in self.space.shapes:
+            self.space.remove(self.shape, self.body)
+
+
+def make_vignette(size, alpha=VIGNETTE_ALPHA):
+    """Dark vignette overlay."""
+    w, h = size
+    vignette = pygame.Surface(size, pygame.SRCALPHA)
+    # Large radial gradient by drawing expanding rects with alpha
+    for i in range(12):
+        pad = int(i * max(w, h) / 20)
+        rect = pygame.Rect(-pad, -pad, w + 2 * pad, h + 2 * pad)
+        a = int(alpha * (i + 1) / 12)
+        pygame.draw.rect(vignette, (0, 0, 0, a), rect, width=pad // 2)
+    return vignette
+
+
+def main():
+    pygame.init()
+    pygame.display.set_caption("Rotating Aikazigon — Physics Playground")
+    screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+    clock = pygame.time.Clock()
+
+    # Pymunk draw config to match Pygame y-down coordinates
+    pymunk.pygame_util.positive_y_is_up = False
+
+    # Space (physics world)
+    space = pymunk.Space()
+    space.gravity = (0.0, INIT_GRAVITY)  # downwards on screen
+    space.damping = 0.999
+    space.iterations = 24
+    space.use_spatial_hash(50.0, 4000)
+
+    center = Vec2d(SCREEN_W / 2, SCREEN_H / 2)
+    radius = min(SCREEN_W, SCREEN_H) / 2 - CONTAINER_MARGIN
+    aikazigon = Aikazigon(space, center, radius, INIT_SIDES, WALL_THICKNESS)
+
+    # Rotation state
+    rotation_speed = INIT_ROT_SPEED
+    paused_rotation = False
+
+    # Balls and helpers
+    balls = []
+    auto_spawn = False
+    spawn_accum = 0.0
+    slowmo = False
+    help_on = True
+    gravity_sign = 1.0
+
+    # Subtle rumble based on collision impulse
+    shake = 0.0
+    rng = random.Random(1337)
+
+    def post_solve(arbiter, _space, _data):
+        nonlocal shake
+        imp = arbiter.total_impulse.length
+        # Normalize impulse to a small screen shake
+        shake += min(imp / 17000.0, 1.2)
+
+    handler = space.add_default_collision_handler()
+    handler.post_solve = post_solve
+
+    vignette = make_vignette((SCREEN_W, SCREEN_H), VIGNETTE_ALPHA)
+
+    # Fixed step accumulator
+    fixed_dt = 1.0 / 240.0
+    time_accum = 0.0
+
+    running = True
+    while running:
+        # --------------- Input ---------------
+        dt = clock.tick(FPS) / 1000.0
+        if slowmo:
+            dt *= SLOWMO_FACTOR
+        time_accum += dt
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_SPACE:
+                    # Add a single ball immediately
+                    pos = center + Vec2d(rng.uniform(-radius * 0.2, radius * 0.2),
+                                         rng.uniform(-radius * 0.2, radius * 0.2))
+                    balls.append(Ball(space, pos))
+
+                elif event.key == pygame.K_a:
+                    auto_spawn = not auto_spawn
+
+                elif event.key == pygame.K_p:
+                    paused_rotation = not paused_rotation
+
+                elif event.key == pygame.K_LEFT:
+                    rotation_speed *= 0.85
+
+                elif event.key == pygame.K_RIGHT:
+                    rotation_speed *= 1.15
+
+                elif event.key == pygame.K_UP:
+                    g = (space.gravity[0], space.gravity[1] + 120 * gravity_sign)
+                    space.gravity = g
+
+                elif event.key == pygame.K_DOWN:
+                    g = (space.gravity[0], space.gravity[1] - 120 * gravity_sign)
+                    space.gravity = g
+
+                elif event.key == pygame.K_LEFTBRACKET:
+                    aikazigon.set_sides(aikazigon.sides - 1)
+
+                elif event.key == pygame.K_RIGHTBRACKET:
+                    aikazigon.set_sides(aikazigon.sides + 1)
+
+                elif event.key == pygame.K_s:
+                    slowmo = not slowmo
+
+                elif event.key == pygame.K_g:
+                    gravity_sign *= -1.0
+                    space.gravity = (0.0, abs(space.gravity[1]) * gravity_sign)
+
+                elif event.key == pygame.K_r:
+                    # Reset (remove all balls, recenter, reset speeds)
+                    for b in balls:
+                        b.remove()
+                    balls.clear()
+                    aikazigon.set_angle(0.0)
+                    rotation_speed = INIT_ROT_SPEED * (1 if gravity_sign > 0 else -1)
+                    space.gravity = (0.0, INIT_GRAVITY * gravity_sign)
+
+                elif event.key == pygame.K_c:
+                    # Clear balls only
+                    for b in balls:
+                        b.remove()
+                    balls.clear()
+
+                elif event.key == pygame.K_h:
+                    help_on = not help_on
+
+        # Hold SPACE to add balls gradually
+        keys = pygame.key.get_pressed()
+        if keys[pygame.K_SPACE]:
+            spawn_accum += dt * 8.0  # faster than auto
+            while spawn_accum >= 1.0:
+                spawn_accum -= 1.0
+                pos = center + Vec2d(rng.uniform(-radius * 0.35, radius * 0.35),
+                                     rng.uniform(-radius * 0.35, radius * 0.35))
+                balls.append(Ball(space, pos))
+
+        # Auto-spawn drip
+        if auto_spawn:
+            spawn_accum += dt * AUTO_SPAWN_RATE
+            while spawn_accum >= 1.0:
+                spawn_accum -= 1.0
+                pos = center + Vec2d(rng.uniform(-radius * 0.3, radius * 0.3),
+                                     rng.uniform(-radius * 0.3, radius * 0.3))
+                balls.append(Ball(space, pos))
+
+        # --------------- Physics step (fixed) ---------------
+        # Update container rotation (kinematic body) velocity
+        aikazigon.set_angular_velocity(0.0 if paused_rotation else rotation_speed)
+
+        # Fixed stepping improves stability with fast rotation / thin walls
+        while time_accum >= fixed_dt:
+            space.step(fixed_dt)
+            time_accum -= fixed_dt
+
+        # Decay rumble
+        shake *= 0.92
+
+        # --------------- Render ---------------
+        # Background
+        screen.fill(BG_COLOR)
+
+        # Soft motion fade layer to gently integrate trails
+        fade = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        fade.fill((0, 0, 0, TRAIL_FADE_ALPHA))
+        screen.blit(fade, (0, 0))
+
+        # Optional screen shake (translate rendering slightly)
+        offset_x = int((rng.random() - 0.5) * 6 * min(1.0, shake))
+        offset_y = int((rng.random() - 0.5) * 6 * min(1.0, shake))
+        render_offset = (offset_x, offset_y)
+
+        # Draw balls
+        balls_layer = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        for b in balls:
+            b.draw(balls_layer)
+        screen.blit(balls_layer, render_offset)
+
+        # Draw rotating container last for crisp lines
+        container_layer = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        aikazigon.draw(container_layer)
+        screen.blit(container_layer, render_offset)
+
+        # Vignette
+        screen.blit(vignette, (0, 0))
+
+        # HUD
+        font = pygame.font.SysFont("consolas,menlo,monospace", 18)
+        lines = [
+            f"FPS: {int(clock.get_fps()):3d}",
+            f"Balls: {len(balls)}",
+            f"Sides: {aikazigon.sides}",
+            f"Rotation: {math.degrees(rotation_speed):.1f}°/s {'(paused)' if paused_rotation else ''}",
+            f"Gravity: {space.gravity[1]:.0f} px/s²",
+            f"Auto-spawn: {'ON' if auto_spawn else 'OFF'}  Slow-mo: {'ON' if slowmo else 'OFF'}",
+        ]
+        for i, text in enumerate(lines):
+            surf = font.render(text, True, (220, 230, 255))
+            screen.blit(surf, (14, 12 + i * 20))
+
+        if help_on:
+            help_lines = [
+                "SPACE add balls (hold)   A auto-spawn",
+                "[ / ] sides              LEFT/RIGHT rotation speed",
+                "UP/DOWN gravity          G flip gravity",
+                "S slow-mo                P pause rotation",
+                "C clear balls            R reset",
+                "H hide/show this help",
+            ]
+            font2 = pygame.font.SysFont("consolas,menlo,monospace", 16)
+            pad = 8
+            block_w = 520
+            block_h = pad * 2 + len(help_lines) * 20
+            help_bg = pygame.Surface((block_w, block_h), pygame.SRCALPHA)
+            pygame.draw.rect(help_bg, (10, 14, 28, 190), help_bg.get_rect(), border_radius=6)
+            pygame.draw.rect(help_bg, (80, 110, 170, 220), help_bg.get_rect(), width=1, border_radius=6)
+            for i, t in enumerate(help_lines):
+                surf = font2.render(t, True, (210, 220, 245))
+                help_bg.blit(surf, (pad + 10, pad + i * 20))
+            screen.blit(help_bg, (SCREEN_W - block_w - 16, 16))
+
+        pygame.display.flip()
+
+    # Cleanup
+    for b in balls:
+        b.remove()
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()
